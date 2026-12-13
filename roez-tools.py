@@ -11,7 +11,9 @@ import json
 import os
 import platform
 import pty
+import random
 import re
+import select
 import shutil
 import signal
 import site
@@ -24,6 +26,13 @@ import tempfile
 import threading
 import time
 import urllib.parse
+
+try:
+    import termios
+    import tty
+except Exception:              # non-POSIX fallback; the opening sequence
+    termios = None              # just no-ops without these (see _supports_intro)
+    tty = None
 
 RED    = "\033[1;31m"
 GREEN  = "\033[1;32m"
@@ -44,6 +53,13 @@ LOGO = [
 ]
 
 GRADIENT = [196, 202, 208, 214, 220, 226]
+
+MATRIX_CHARS = (
+    "ｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾅﾆﾇﾈﾉﾊﾋﾌﾍﾎﾏﾐﾑﾒﾓﾔﾕﾖﾗﾘﾙﾚﾛﾜﾝ"
+    "0123456789"
+    "ROEZTOOLS!@#$%&*<>/\\|+=-:;."
+)
+MATRIX_RAMP = [51, 51, 45, 45, 39, 39, 33, 33, 27, 27, 22, 22, 232, 232]
 
 
 # ═══════════════════════════ CONFIGURATION ═══════════════════════════
@@ -166,6 +182,207 @@ def confirm(prompt, default=True):
     if not ans:
         return default
     return ans in ("y", "yes")
+
+
+# ═══════════════════════════ OPENING SEQUENCE ═══════════════════════════
+# A digital-rain intro (richer than plain cmatrix: gradient trails, mixed
+# glyph set, and the falling rain resolves into the ROEZ TOOLS logo) followed
+# by a loading bar, shown once before the main menu. Purely cosmetic: any
+# failure here must never block getting to the actual menu, and pressing any
+# key skips straight through.
+
+def _key_pressed() -> bool:
+    try:
+        return bool(select.select([sys.stdin], [], [], 0)[0])
+    except Exception:
+        return False
+
+
+def _drain_keys() -> None:
+    # Must check the actual bytes read, not just select()'s readiness signal:
+    # an already-EOF'd stdin is perpetually reported "readable" by select()
+    # (reading it keeps returning 0 bytes immediately, which never un-readies
+    # it), so relying on select() alone here is a real infinite-loop risk -
+    # reproduced directly while building this before adding the `if not ...:
+    # break` guard below.
+    try:
+        while select.select([sys.stdin], [], [], 0)[0]:
+            if not os.read(sys.stdin.fileno(), 1024):
+                break
+    except Exception:
+        pass
+
+
+def _supports_intro() -> bool:
+    if os.environ.get("ROEZ_NO_INTRO") == "1":
+        return False
+    if termios is None or tty is None:
+        return False
+    try:
+        return sys.stdout.isatty() and sys.stdin.isatty()
+    except Exception:
+        return False
+
+
+def _run_matrix_frames(cols, rows, duration, sleep_fn, key_check, out) -> int:
+    """
+    Core digital-rain simulation, kept separate from terminal-mode setup so
+    it can be driven directly (fake size, no-op sleep, a captured stream)
+    without needing a real interactive terminal. Returns the frame count.
+    """
+    drops = [random.randint(-rows, 0) for _ in range(cols)]
+    speeds = [random.choice([1, 1, 1, 2]) for _ in range(cols)]
+    trail = 14
+
+    logo_rows = len(LOGO)
+    logo_width = max(len(line) for line in LOGO)
+    start_row = max((rows - logo_rows) // 2 - 1, 1)
+    start_col = max((cols - logo_width) // 2, 0)
+    reveal_start = duration * 0.45
+    logo_cols = set(range(start_col, min(start_col + logo_width, cols)))
+
+    t0 = time.monotonic()
+    frame = 0
+    frame_cap = 4000  # safety net: a misbehaving clock/sleep_fn can't spin forever
+    while frame < frame_cap:
+        elapsed = time.monotonic() - t0
+        if elapsed >= duration or key_check():
+            break
+
+        reveal_progress = 0.0
+        if elapsed > reveal_start and duration > reveal_start:
+            reveal_progress = min(1.0, (elapsed - reveal_start) / (duration - reveal_start))
+
+        buf = []
+        for col in range(cols):
+            if frame % speeds[col] != 0:
+                continue
+            drops[col] += 1
+            head = drops[col]
+
+            revealed = False
+            if col in logo_cols and reveal_progress > 0:
+                local = (col - start_col) / max(logo_width, 1)
+                revealed = reveal_progress > local
+
+            for i in range(trail):
+                r = head - i
+                if r < 0 or r >= rows:
+                    continue
+                if revealed and start_row <= r < start_row + logo_rows:
+                    continue  # the static logo draws this cell instead
+                ch = random.choice(MATRIX_CHARS)
+                if i == 0:
+                    color = "\033[1;97m"       # bright head
+                else:
+                    color = f"\033[38;5;{MATRIX_RAMP[min(i, len(MATRIX_RAMP) - 1)]}m"
+                buf.append(f"\033[{r + 1};{col + 1}H{color}{ch}")
+
+            erase_r = head - trail
+            if 0 <= erase_r < rows:
+                buf.append(f"\033[{erase_r + 1};{col + 1}H ")
+            if head - trail > rows + trail:
+                drops[col] = random.randint(-rows, 0)
+                speeds[col] = random.choice([1, 1, 1, 2])
+
+        if reveal_progress > 0:
+            for li, line in enumerate(LOGO):
+                r = start_row + li
+                if not (0 <= r < rows):
+                    continue
+                visible_width = int(logo_width * reveal_progress)
+                shown = line[:visible_width]
+                if shown:
+                    c = GRADIENT[min(li, len(GRADIENT) - 1)]
+                    buf.append(f"\033[{r + 1};{start_col + 1}H\033[1;38;5;{c}m{shown}")
+
+        out.write("".join(buf) + "\033[0m")
+        out.flush()
+        frame += 1
+        sleep_fn(0.045)
+    return frame
+
+
+def matrix_intro(duration: float = 3.2) -> None:
+    """Digital-rain opening that resolves into the ROEZ TOOLS logo. Press any key to skip."""
+    if not _supports_intro():
+        return
+    try:
+        size = os.get_terminal_size()
+    except Exception:
+        return
+    cols, rows = size.columns, size.lines
+    if cols < 60 or rows < 18:
+        return  # too small to render meaningfully; skip straight to the menu
+
+    fd = sys.stdin.fileno()
+    old_settings = None
+    try:
+        old_settings = termios.tcgetattr(fd)
+        tty.setcbreak(fd)
+    except Exception:
+        old_settings = None
+
+    try:
+        sys.stdout.write("\033[?25l")   # hide cursor
+        clear()
+        _run_matrix_frames(cols, rows, duration, time.sleep, _key_pressed, sys.stdout)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if old_settings is not None:
+            try:
+                termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+            except Exception:
+                pass
+        sys.stdout.write("\033[?25h")   # show cursor
+        _drain_keys()
+        clear()
+
+
+def loading_screen(duration: float = 1.6) -> None:
+    if not _supports_intro():
+        print(CYAN + "  Loading..." + RESET)
+        time.sleep(0.3)
+        return
+    width = get_terminal_width()
+    bar_width = min(50, max(20, width - 24))
+    steps = [
+        "Loading core modules",
+        "Preparing OSINT engines",
+        "Initializing network layer",
+        "Finalizing environment",
+    ]
+    clear()
+    for i, line in enumerate(LOGO):
+        c = GRADIENT[min(i, len(GRADIENT) - 1)]
+        print(f"\033[1;38;5;{c}m" + line.center(width) + RESET)
+    print()
+
+    t0 = time.monotonic()
+    while True:
+        elapsed = time.monotonic() - t0
+        progress = min(1.0, elapsed / duration)
+        filled = int(bar_width * progress)
+        bar = "█" * filled + "░" * (bar_width - filled)
+        label = steps[min(int(progress * len(steps)), len(steps) - 1)]
+        sys.stdout.write("\r" + CYAN + f"  [{bar}] {int(progress * 100):3d}%  " + WHITE + label + " " * 10 + RESET)
+        sys.stdout.flush()
+        if progress >= 1.0 or _key_pressed():
+            break
+        time.sleep(0.03)
+    sys.stdout.write("\n\n")
+    time.sleep(0.1)
+
+
+def show_opening() -> None:
+    try:
+        matrix_intro()
+        loading_screen()
+    except Exception:
+        pass   # cosmetic only; must never block getting to the menu
+    finally:
+        clear()
 
 
 # ═══════════════════════════ TEXT UTILITIES ═══════════════════════════
@@ -1893,6 +2110,8 @@ def parse_args():
                    help="force a clean reinstall of the OSINT dependencies")
     p.add_argument("--doctor", action="store_true",
                    help="diagnose the environment: Python, dependencies, external tools, connectivity")
+    p.add_argument("--no-intro", action="store_true",
+                   help="skip the matrix-style opening animation (same effect as setting ROEZ_NO_INTRO=1)")
     return p.parse_args()
 
 
@@ -1911,6 +2130,10 @@ def main():
         setup_environment(repair=args.repair)
         pause()
         return
+
+    if args.no_intro:
+        os.environ["ROEZ_NO_INTRO"] = "1"
+    show_opening()
 
     startup_check()
 
